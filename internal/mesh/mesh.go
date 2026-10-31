@@ -36,6 +36,12 @@ const (
 	minSuspect  = time.Second
 	lossPenalty = 200 // ms, CONTRACTS §5.5
 	ewmaAlpha   = 0.2
+
+	// Routing (CONTRACTS §5.6).
+	relayPenalty = 1.0 // ms added to a relayed path
+	switchRatio  = 0.8 // a new path must cost at most 80% of the current one...
+	switchRounds = 3   // ...for 3 consecutive rounds
+	staleRow     = 3 * time.Second
 )
 
 var (
@@ -59,6 +65,13 @@ type Row struct {
 	Site    string
 	RTT     map[string]float64
 	Suspect []string
+	At      time.Time // when this site received it
+}
+
+// route is how this site reaches one peer of its own jurisdiction.
+type route struct {
+	via    string // relay site, "" = direct
+	better int    // consecutive rounds a cheaper path won by the switch margin
 }
 
 type link struct {
@@ -78,8 +91,9 @@ type Mesh struct {
 	listeners map[string]*listener // kind + "/" + group
 	conns     map[*conn]struct{}
 	faults    api.Faults
-	links     map[string]*link // peer -> what this site measures
-	rows      map[string]Row   // peer -> latest row it sent us
+	links     map[string]*link  // peer -> what this site measures
+	rows      map[string]Row    // peer -> latest row it sent us
+	routes    map[string]*route // same-jurisdiction peer -> current path
 
 	FirewallBlocked atomic.Int64
 	RelayedStreams  atomic.Int64
@@ -89,11 +103,16 @@ func New(t *topo.Topology, self string) *Mesh {
 	m := &Mesh{
 		t: t, self: self, start: time.Now(), done: make(chan struct{}),
 		listeners: map[string]*listener{}, conns: map[*conn]struct{}{},
-		links: map[string]*link{}, rows: map[string]Row{},
+		links: map[string]*link{}, rows: map[string]Row{}, routes: map[string]*route{},
 	}
 	for _, s := range t.AllSites() {
 		if s.Name != self {
 			m.links[s.Name] = &link{rtt: -1, lastPong: m.start}
+		}
+	}
+	for _, peer := range t.Sites(t.Site(self).Jurisdiction) {
+		if peer != self {
+			m.routes[peer] = &route{}
 		}
 	}
 	return m
@@ -107,6 +126,7 @@ func (m *Mesh) Start() error {
 	}
 	m.ln = ln
 	go m.acceptLoop()
+	go m.routeLoop()
 	for peer := range m.links {
 		go m.probe(peer)
 	}
@@ -148,10 +168,15 @@ func (m *Mesh) Listen(kind, group string) net.Listener {
 	return l
 }
 
-// Dial opens a stream to dst carrying data labelled label (CONTRACTS §5).
-// ponytail: direct only until Phase 2.1 picks a relay from the probe rows.
+// Dial opens a stream to dst carrying data labelled label (CONTRACTS §5), over
+// the current route (§5.6). If the chosen relay is unreachable it tries direct.
 func (m *Mesh) Dial(dst, kind, group, label string, timeout time.Duration) (net.Conn, error) {
-	return m.dialVia(dst, "", kind, group, label, timeout)
+	via := m.via(dst)
+	c, err := m.dialVia(dst, via, kind, group, label, timeout)
+	if err != nil && via != "" && !errors.Is(err, ErrResidency) {
+		return m.dialVia(dst, "", kind, group, label, timeout)
+	}
+	return c, err
 }
 
 func (m *Mesh) dialVia(dst, via, kind, group, label string, timeout time.Duration) (net.Conn, error) {
@@ -183,7 +208,7 @@ func (m *Mesh) dialRaw(next string, h Header, timeout time.Duration) (*conn, err
 		raw.Close()
 		return nil, err
 	}
-	return m.wrap(raw, next), nil
+	return m.wrap(raw, next, &h), nil
 }
 
 func (m *Mesh) acceptLoop() {
@@ -221,7 +246,7 @@ func (m *Mesh) handle(raw net.Conn) {
 		raw.Close()
 		return
 	}
-	c := m.wrap(raw, peer)
+	c := m.wrap(raw, peer, nil)
 	if h.Kind == KindProbe {
 		m.serveProbe(c, h.Src)
 		return
@@ -246,7 +271,7 @@ func (m *Mesh) relay(raw net.Conn, h Header) {
 		m.block(raw)
 		return
 	}
-	in := m.wrap(raw, h.Src)
+	in := m.wrap(raw, h.Src, nil)
 	out, err := m.dialRaw(h.Dst, h, 2*time.Second)
 	if err != nil {
 		in.Close()
@@ -367,7 +392,7 @@ func (m *Mesh) serveProbe(c *conn, src string) {
 			}
 		case "row":
 			m.mu.Lock()
-			m.rows[src] = Row{Site: src, RTT: msg.RTT, Suspect: msg.Suspect}
+			m.rows[src] = Row{Site: src, RTT: msg.RTT, Suspect: msg.Suspect, At: time.Now()}
 			m.mu.Unlock()
 		}
 	}
@@ -399,7 +424,11 @@ func (m *Mesh) Links() map[string]api.LinkState {
 	defer m.mu.Unlock()
 	out := make(map[string]api.LinkState, len(m.links))
 	for p, l := range m.links {
-		out[p] = api.LinkState{RTTms: math.Round(l.rtt*10) / 10, Suspect: suspect(l)}
+		ls := api.LinkState{RTTms: math.Round(l.rtt*10) / 10, Suspect: suspect(l)}
+		if r := m.routes[p]; r != nil {
+			ls.Via = r.via
+		}
+		out[p] = ls
 	}
 	return out
 }
@@ -427,6 +456,180 @@ func (m *Mesh) Rows() map[string]Row {
 		out[k] = v
 	}
 	return out
+}
+
+// TryHop opens a header-only stream with label to dst (through via, if set) and reports
+// which check refused it: "sender" (M1), "relay" (M2), "receiver" (M3), or "" if accepted.
+// bypass skips this site's own M1 check, as a buggy sender would. No record data is sent.
+func (m *Mesh) TryHop(dst, via, label string, bypass bool) (string, error) {
+	if m.t.Site(dst) == nil || via != "" && m.t.Site(via) == nil {
+		return "", fmt.Errorf("unknown site %q/%q", dst, via)
+	}
+	var c net.Conn
+	var err error
+	if bypass {
+		next := dst
+		if via != "" {
+			next = via
+		}
+		c, err = m.dialRaw(next, Header{V: 1, Kind: KindHTTP, Src: m.self, Dst: dst, Label: label, Via: via}, time.Second)
+	} else {
+		c, err = m.dialVia(dst, via, KindHTTP, "", label, time.Second)
+	}
+	if errors.Is(err, ErrResidency) {
+		return "sender", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	defer c.Close()
+	// A refusing hop closes the stream at once; an accepted one waits for an HTTP request.
+	c.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+	if _, err := c.Read(make([]byte, 1)); err != nil && !errors.Is(err, os.ErrDeadlineExceeded) {
+		if via != "" {
+			return "relay", nil
+		}
+		return "receiver", nil
+	}
+	return "", nil
+}
+
+// --- routing (CONTRACTS §5.6) ---
+
+func (m *Mesh) via(dst string) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if r := m.routes[dst]; r != nil {
+		return r.via
+	}
+	return ""
+}
+
+func (m *Mesh) routeLoop() {
+	t := time.NewTicker(rowEvery)
+	defer t.Stop()
+	for {
+		select {
+		case <-m.done:
+			return
+		case <-t.C:
+			m.reroute()
+		}
+	}
+}
+
+// reroute runs one routing round: for every same-jurisdiction peer, compare the
+// current path with the cheapest one and switch with hysteresis. A broken current
+// path switches at once. Streams dialled on an abandoned path are closed so their
+// owners (Raft transport, HTTP client) redial over the new one.
+func (m *Mesh) reroute() {
+	m.mu.Lock()
+	var cut []*conn
+	for dst, r := range m.routes {
+		bestVia, best := m.bestPathLocked(dst)
+		if m.faults.NoDetours { // demo switch: every path direct, at once
+			bestVia, best = "", 0
+		}
+		if bestVia == r.via {
+			r.better = 0
+			continue
+		}
+		cur := m.pathCostLocked(dst, r.via)
+		broken := math.IsInf(cur, 1) && !math.IsInf(best, 1) || m.faults.NoDetours
+		if best <= switchRatio*cur {
+			r.better++
+		} else {
+			r.better = 0
+		}
+		if !broken && r.better < switchRounds {
+			continue
+		}
+		for c := range m.conns {
+			if c.dialed && c.dst == dst && c.via == r.via {
+				cut = append(cut, c)
+			}
+		}
+		r.via, r.better = bestVia, 0
+	}
+	m.mu.Unlock()
+	for _, c := range cut {
+		c.Close()
+	}
+}
+
+// bestPathLocked returns the cheapest path to dst: direct, or one relay among the
+// sites allowed for dst's jurisdiction (the only label this site sends to dst).
+func (m *Mesh) bestPathLocked(dst string) (string, float64) {
+	bestVia, best := "", m.pathCostLocked(dst, "")
+	for _, r := range m.t.Sites(m.t.Site(dst).Jurisdiction) {
+		if r == m.self || r == dst {
+			continue
+		}
+		if c := m.pathCostLocked(dst, r); c < best {
+			bestVia, best = r, c
+		}
+	}
+	return bestVia, best
+}
+
+// pathCostLocked is the measured round trip of a path in ms; +Inf if any hop is suspect or unknown.
+func (m *Mesh) pathCostLocked(dst, via string) float64 {
+	if via == "" {
+		return m.linkCostLocked(dst)
+	}
+	row, ok := m.rows[via]
+	if !ok || time.Since(row.At) > staleRow || slices.Contains(row.Suspect, dst) {
+		return math.Inf(1)
+	}
+	b, ok := row.RTT[dst]
+	if !ok {
+		return math.Inf(1)
+	}
+	return m.linkCostLocked(via) + b + relayPenalty
+}
+
+// Cost is the best measured round trip in ms between sites a and b of one jurisdiction:
+// direct, or through one relay of that jurisdiction (CONTRACTS §5.6, §6.4). It combines this
+// site's own links with the rows its peers send; +Inf when a needed hop is unknown or suspect.
+func (m *Mesh) Cost(a, b string) float64 {
+	if a == b {
+		return 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	best := m.rttLocked(a, b)
+	for _, r := range m.t.Sites(m.t.Site(b).Jurisdiction) {
+		if r != a && r != b {
+			best = min(best, m.rttLocked(a, r)+m.rttLocked(r, b)+relayPenalty)
+		}
+	}
+	return best
+}
+
+// rttLocked is the measured RTT of one link: this site's own measurement when it is an end, else x's row.
+func (m *Mesh) rttLocked(x, y string) float64 {
+	switch m.self {
+	case x:
+		return m.linkCostLocked(y)
+	case y:
+		return m.linkCostLocked(x)
+	}
+	row, ok := m.rows[x]
+	if !ok || time.Since(row.At) > staleRow || slices.Contains(row.Suspect, y) {
+		return math.Inf(1)
+	}
+	if v, ok := row.RTT[y]; ok {
+		return v
+	}
+	return math.Inf(1)
+}
+
+func (m *Mesh) linkCostLocked(peer string) float64 {
+	l := m.links[peer]
+	if l == nil || l.rtt < 0 || suspect(l) {
+		return math.Inf(1)
+	}
+	return l.rtt
 }
 
 // --- faults (CONTRACTS §5.5, §8) ---
@@ -536,6 +739,11 @@ type conn struct {
 	net.Conn
 	m    *Mesh
 	peer string // immediate TCP peer
+
+	// set when this site dialled a data stream, so routing can retire it (§5.6)
+	dialed   bool
+	dst, via string
+
 	ch   chan chunk
 	done chan struct{}
 	once sync.Once
@@ -549,8 +757,12 @@ type conn struct {
 	deadline time.Time
 }
 
-func (m *Mesh) wrap(raw net.Conn, peer string) *conn {
+// wrap adds simulated delay to raw; h is the header when this site dialled the stream.
+func (m *Mesh) wrap(raw net.Conn, peer string, h *Header) *conn {
 	c := &conn{Conn: raw, m: m, peer: peer, ch: make(chan chunk, 64), done: make(chan struct{})}
+	if h != nil && h.Kind != KindProbe {
+		c.dialed, c.dst, c.via = true, h.Dst, h.Via
+	}
 	m.mu.Lock()
 	m.conns[c] = struct{}{}
 	m.mu.Unlock()
