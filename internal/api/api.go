@@ -69,6 +69,9 @@ type ProduceResponse struct {
 	Count       int    `json:"count"`
 	Duplicate   bool   `json:"duplicate"`
 	Leader      string `json:"leader"`
+	// Spooled is set only by the SDK (CONTRACTS §4.4): the batch sits in the client's local
+	// spool, inside its jurisdiction, waiting for the brokers. BaseOffset is then -1.
+	Spooled bool `json:"spooled,omitempty"`
 }
 
 // FetchRequest: POST /v1/fetch (CONTRACTS §4.3.2).
@@ -122,10 +125,23 @@ type PartitionInfo struct {
 	Voters []string `json:"voters"`
 }
 
+// HopRequest: POST /v1/debug/hop (CONTRACTS §4.3.8). Opens a header-only mesh stream, no record data.
+type HopRequest struct {
+	Dst    string `json:"dst"`
+	Via    string `json:"via,omitempty"`
+	Label  string `json:"label"`
+	Bypass bool   `json:"bypass"` // skip the sender's own check (M1), as a buggy broker would
+}
+
+type HopResponse struct {
+	RefusedBy string `json:"refused_by"` // "sender" (M1), "relay" (M2), "receiver" (M3), or "" if accepted
+}
+
 // Faults: GET/POST /v1/faults (CONTRACTS §8). POST replaces the whole fault state.
 type Faults struct {
-	Links []LinkFault `json:"links"`
-	Down  []string    `json:"down"` // sites that behave as dead
+	Links     []LinkFault `json:"links"`
+	Down      []string    `json:"down"`                 // sites that behave as dead
+	NoDetours bool        `json:"no_detours,omitempty"` // demo A/B switch: routing keeps every path direct
 }
 
 // LinkFault degrades the link between sites A and B in both directions.
@@ -154,14 +170,24 @@ type LinkState struct {
 }
 
 type GroupState struct {
-	ID           string `json:"id"`
-	Role         string `json:"role"` // leader | follower | candidate | shutdown
-	Leader       string `json:"leader"`
-	Term         uint64 `json:"term"`
-	CommitIndex  uint64 `json:"commit_index"`
-	AppliedIndex uint64 `json:"applied_index"`
-	LogEndOffset int64  `json:"log_end_offset"` // next offset to assign
-	LastWriteMS  int64  `json:"last_write_ms"`  // wall time of the last applied produce
+	ID           string  `json:"id"`
+	Role         string  `json:"role"` // leader | follower | candidate | shutdown
+	Leader       string  `json:"leader"`
+	Term         uint64  `json:"term"`
+	CommitIndex  uint64  `json:"commit_index"`
+	AppliedIndex uint64  `json:"applied_index"`
+	LogEndOffset int64   `json:"log_end_offset"` // next offset to assign
+	LastWriteMS  int64   `json:"last_write_ms"`  // leader wall time of the last applied produce
+	Pauses       []Pause `json:"pauses"`         // recent write pauses, oldest first (CONTRACTS §6.3)
+	// Scores is the leader's placement view (CONTRACTS §6.4): voter -> expected write cost in ms,
+	// -1 when unknown. Only the leader reports it.
+	Scores map[string]float64 `json:"scores,omitempty"`
+}
+
+// Pause is a gap between two consecutive applied produces, 0.3 s to 30 s long.
+type Pause struct {
+	EndMS int64 `json:"end_ms"` // leader wall time of the write that ended it
+	GapMS int64 `json:"gap_ms"`
 }
 
 type Counters struct {
@@ -169,5 +195,6 @@ type Counters struct {
 	ResidencyDenied    int64            `json:"residency_denied"`
 	FirewallBlocked    int64            `json:"firewall_blocked"`
 	RelayedStreams     int64            `json:"relayed_streams"`
+	LeaderTransfers    int64            `json:"leader_transfers"` // leadership handed off by placement (§6.4)
 	StoredBytesByLabel map[string]int64 `json:"stored_bytes_by_label"`
 }
