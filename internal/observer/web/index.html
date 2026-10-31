@@ -1,0 +1,347 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hydra Stream · live</title>
+<style>
+  :root {
+    --bg: #0d1117; --panel: #151b23; --panel2: #1b222c; --border: #2b3340; --text: #e6edf3; --muted: #8d96a0;
+    --ok: #2fbf71; --warn: #f2b84b; --bad: #ff5f5f; --detour: #c58cff;
+    --EU: #4c8dff; --IN: #ff8a3d; --US: #2fbf71;
+  }
+  @media (prefers-color-scheme: light) {
+    :root { --bg: #f5f6f8; --panel: #ffffff; --panel2: #f0f2f5; --border: #d5dae1; --text: #1b1f24; --muted: #5d6670;
+            --ok: #1a9e55; --warn: #b7791f; --bad: #d93636; --detour: #8a4fd8; --EU: #2f6fe0; --IN: #e0661a; --US: #1a9e55; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  header { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; padding: 12px 20px; border-bottom: 1px solid var(--border); }
+  .brand b { font-size: 18px; } .brand span { color: var(--muted); margin-left: 8px; }
+  .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  button, select { background: var(--panel2); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 7px 12px; font: inherit; cursor: pointer; }
+  button:hover { border-color: var(--muted); }
+  button.primary { border-color: var(--ok); color: var(--ok); }
+  main { display: grid; grid-template-columns: minmax(0, 2fr) minmax(300px, 1fr); gap: 16px; padding: 16px 20px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; min-width: 0; }
+  h2 { margin: 0 0 10px; font-size: 13px; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); font-weight: 600; }
+  h2 small { text-transform: none; letter-spacing: 0; font-weight: 400; margin-left: 8px; }
+  svg { width: 100%; height: auto; display: block; }
+  .detours { color: var(--detour); font-weight: 600; margin-top: 4px; min-height: 20px; }
+  .legend { display: flex; flex-wrap: wrap; gap: 14px; color: var(--muted); font-size: 12px; margin-top: 6px; }
+  .legend i { display: inline-block; width: 18px; height: 3px; vertical-align: middle; margin-right: 6px; border-radius: 2px; }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  th, td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+  th { color: var(--muted); font-weight: 500; font-size: 12px; }
+  td.num, th.num { text-align: right; }
+  .own { background: color-mix(in srgb, var(--ok) 14%, transparent); }
+  .leak { background: color-mix(in srgb, var(--bad) 30%, transparent); color: var(--bad); font-weight: 700; }
+  .zero { color: var(--muted); }
+  .big { font-size: 15px; margin-bottom: 10px; } .big b { font-size: 34px; margin-right: 8px; }
+  .big.ok b { color: var(--ok); } .big.bad b { color: var(--bad); }
+  .refusals { display: grid; grid-template-columns: 1fr auto; gap: 4px 12px; margin-top: 12px; color: var(--muted); }
+  .refusals b { color: var(--text); text-align: right; }
+  .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 6px; vertical-align: 0; }
+  .bar { position: relative; height: 8px; width: 120px; background: var(--panel2); border-radius: 4px; overflow: hidden; display: inline-block; vertical-align: middle; margin-right: 8px; }
+  .bar > span { position: absolute; inset: 0 auto 0 0; border-radius: 4px; }
+  .chip { display: inline-block; padding: 0 6px; border-radius: 6px; background: var(--panel2); margin-right: 4px; font-size: 12px; }
+  .chip.hot { color: var(--bad); }
+  .ok-t { color: var(--ok); } .warn-t { color: var(--warn); } .bad-t { color: var(--bad); } .muted { color: var(--muted); }
+  #events { list-style: none; margin: 0; padding: 0; max-height: 330px; overflow: auto; font-size: 13px; }
+  #events li { padding: 4px 0; border-bottom: 1px solid var(--border); }
+  #events time { color: var(--muted); margin-right: 8px; font-variant-numeric: tabular-nums; }
+  #banner { display: none; background: var(--bad); color: #fff; padding: 6px 20px; }
+  .node { cursor: pointer; } .link-hit { cursor: pointer; }
+  @keyframes flow { to { stroke-dashoffset: -24; } }
+  .detour { animation: flow .8s linear infinite; }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<div id="banner">Observer cannot reach /api/state</div>
+<header>
+  <div class="brand"><b>Hydra Stream</b><span>live · <span id="clock">–</span></span></div>
+  <div class="controls">
+    <button id="slow" title="Add 300 ms each way and 5% loss to this link">Slow link</button>
+    <select id="downSite" aria-label="Site to take down"></select>
+    <button id="down">Take site down</button>
+    <button id="detours" title="A/B switch: keep every mesh path direct">Detours: on</button>
+    <button id="heal" class="primary">Heal all</button>
+  </div>
+</header>
+<main>
+  <section class="card">
+    <h2>Mesh<small>click a site to take it down or bring it back · click a link to slow or heal it</small></h2>
+    <svg id="map" viewBox="0 0 960 330" role="img" aria-label="Sites, links and detours by jurisdiction"></svg>
+    <div id="detours" class="detours">–</div>
+    <div class="legend">
+      <span><i style="background:var(--ok)"></i>healthy link</span>
+      <span><i style="background:var(--warn)"></i>slow link</span>
+      <span><i style="background:var(--bad)"></i>suspect link</span>
+      <span><i style="background:var(--detour)"></i>detour through a relay in the same jurisdiction</span>
+      <span>★n leads n partitions</span>
+    </div>
+  </section>
+  <section class="card">
+    <h2>Residency</h2>
+    <div id="viol" class="big ok"><b>0</b>bytes stored outside their jurisdiction</div>
+    <table id="matrix"></table>
+    <div class="refusals">
+      <span>Refused at the broker API (R3, R4)</span><b id="denied">0</b>
+      <span>Refused on the mesh (M1–M3)</span><b id="blocked">0</b>
+      <span>Streams relayed inside a jurisdiction</span><b id="relayed">0</b>
+    </div>
+  </section>
+  <section class="card">
+    <h2>Partitions<small>leaders move to the voter with the lowest placement score; write gap is live; worst pause covers the last 60 s</small></h2>
+    <table id="parts"></table>
+  </section>
+  <section class="card">
+    <h2>Events</h2>
+    <ol id="events"></ol>
+  </section>
+</main>
+<script>
+"use strict";
+const NS = "http://www.w3.org/2000/svg";
+let view = null, prev = null;
+const events = [];
+
+const $ = id => document.getElementById(id);
+const el = (tag, attrs = {}, text) => {
+  const e = document.createElementNS(NS, tag);
+  for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+  if (text !== undefined) e.textContent = text;
+  return e;
+};
+const jcolor = j => `var(--${j}, var(--muted))`;
+const fmtBytes = n => n >= 1 << 20 ? (n / (1 << 20)).toFixed(1) + " MB" : n >= 1024 ? (n / 1024).toFixed(1) + " KB" : n + " B";
+const secs = ms => (ms / 1000).toFixed(ms < 10000 ? 2 : 1) + " s";
+const site = name => view.sites.find(s => s.site === name);
+const pairKey = (a, b) => a < b ? a + "/" + b : b + "/" + a;
+const linkFault = (a, b) => view.faults.links?.find(l => pairKey(l.a, l.b) === pairKey(a, b));
+
+// --- faults ---
+async function setFaults(f) {
+  await fetch("/api/faults", { method: "POST", body: JSON.stringify({ links: f.links || [], down: f.down || [], no_detours: !!f.no_detours }) });
+}
+function current() { return { links: [...(view.faults.links || [])], down: [...(view.faults.down || [])], no_detours: !!view.faults.no_detours }; }
+function toggleDown(name) {
+  const f = current();
+  f.down = f.down.includes(name) ? f.down.filter(s => s !== name) : [...f.down, name];
+  setFaults(f);
+}
+function toggleSlow(a, b) {
+  const f = current();
+  const has = f.links.some(l => pairKey(l.a, l.b) === pairKey(a, b));
+  f.links = has ? f.links.filter(l => pairKey(l.a, l.b) !== pairKey(a, b)) : [...f.links, { a, b, delay_ms: 300, loss_pct: 5 }];
+  setFaults(f);
+}
+$("heal").onclick = () => setFaults({});
+$("detours").onclick = () => { const f = current(); f.no_detours = !f.no_detours; setFaults(f); };
+$("down").onclick = () => { const s = $("downSite").value; if (s) toggleDown(s); };
+$("slow").onclick = () => { const j = view.jurisdictions[0]; toggleSlow(j.sites[0], j.sites[1]); };
+
+// --- map ---
+function positions() {
+  const pos = {};
+  view.jurisdictions.forEach((j, i) => {
+    const x0 = 10 + i * 317;
+    const spots = [[x0 + 150, 92], [x0 + 66, 236], [x0 + 234, 236]];
+    j.sites.forEach((s, k) => { pos[s] = spots[k % 3]; });
+  });
+  return pos;
+}
+function linkStatus(a, b) {
+  const sa = site(a), sb = site(b);
+  const la = sa?.links?.[b], lb = sb?.links?.[a];
+  if (!sa?.reachable || !sb?.reachable || sa.down || sb.down || la?.suspect || lb?.suspect) return { cls: "bad", rtt: null };
+  const rtt = Math.max(la?.rtt_ms ?? -1, lb?.rtt_ms ?? -1);
+  const base = view.baseline_rtt[pairKey(a, b)] || rtt;
+  const ratio = rtt / base;
+  return { cls: ratio > 4 ? "bad" : ratio > 1.6 ? "warn" : "ok", rtt };
+}
+function drawMap() {
+  const svg = $("map");
+  svg.replaceChildren();
+  const defs = el("defs");
+  const marker = el("marker", { id: "arrow", viewBox: "0 0 10 10", refX: 9, refY: 5, markerWidth: 6, markerHeight: 6, orient: "auto-start-reverse" });
+  marker.append(el("path", { d: "M0 0L10 5L0 10z", fill: "var(--detour)" }));
+  defs.append(marker);
+  svg.append(defs);
+  const pos = positions();
+
+  view.jurisdictions.forEach((j, i) => {
+    const x0 = 10 + i * 317;
+    svg.append(el("rect", { x: x0, y: 8, width: 300, height: 292, rx: 12, fill: jcolor(j.name), "fill-opacity": .06, stroke: jcolor(j.name), "stroke-opacity": .6 }));
+    svg.append(el("text", { x: x0 + 14, y: 30, fill: "var(--text)", "font-weight": 600, "font-size": 14 }, j.name + " jurisdiction"));
+    // links inside the jurisdiction
+    for (let a = 0; a < j.sites.length; a++) for (let b = a + 1; b < j.sites.length; b++) {
+      const A = j.sites[a], B = j.sites[b], st = linkStatus(A, B), fault = linkFault(A, B);
+      const [x1, y1] = pos[A], [x2, y2] = pos[B];
+      const g = el("g", { class: "link-hit" });
+      g.append(el("line", { x1, y1, x2, y2, stroke: "transparent", "stroke-width": 16 }));
+      g.append(el("line", { x1, y1, x2, y2, stroke: `var(--${st.cls})`, "stroke-width": 3, "stroke-dasharray": fault ? "7 5" : "none" }));
+      const label = st.rtt == null ? "suspect" : st.rtt.toFixed(0) + " ms";
+      let lx = (x1 + x2) / 2, ly = (y1 + y2) / 2, anchor = "middle";
+      if (y1 === y2) ly += 22; // bottom link: label below the line, clear of detour arrows
+      else { const left = Math.min(x1, x2) < pos[j.sites[0]][0]; lx += left ? -14 : 14; anchor = left ? "end" : "start"; }
+      g.append(el("text", { x: lx, y: ly, "text-anchor": anchor, fill: `var(--${st.cls})`, "font-size": 12, "font-weight": 600 }, label));
+      g.onclick = () => toggleSlow(A, B);
+      svg.append(g);
+    }
+  });
+  svg.append(el("text", { x: 480, y: 322, "text-anchor": "middle", fill: "var(--muted)", "font-size": 12 },
+    "Only latency rows and leader ids cross borders: records, keys and offsets never do"));
+
+  // detours: a site's route to a peer through a relay
+  const detours = [];
+  for (const s of view.sites) for (const [peer, l] of Object.entries(s.links || {})) {
+    if (!l.via || !pos[peer] || !pos[l.via]) continue;
+    detours.push(`${s.site} → ${peer} via ${l.via}`);
+    const [x1, y1] = pos[s.site], [xv, yv] = pos[l.via], [x2, y2] = pos[peer];
+    const off = s.site < peer ? -9 : 9;
+    svg.append(el("path", { class: "detour", d: `M${x1 + off} ${y1 + off} L${xv + off} ${yv + off} L${x2 + off} ${y2 + off}`, fill: "none",
+      stroke: "var(--detour)", "stroke-width": 2.5, "stroke-dasharray": "8 4", "marker-end": "url(#arrow)" }));
+  }
+  $("detours").textContent = detours.length ? "Detours: " + detours.sort().join(" · ") : "All links direct";
+
+  // sites
+  for (const s of view.sites) {
+    const [cx, cy] = pos[s.site];
+    const g = el("g", { class: "node" });
+    const state = !s.reachable ? "OFFLINE" : s.down ? "DOWN" : "";
+    g.append(el("rect", { x: cx - 56, y: cy - 29, width: 112, height: 58, rx: 10, fill: state ? "color-mix(in srgb, var(--bad) 22%, var(--panel))" : "var(--panel)",
+      stroke: state ? "var(--bad)" : jcolor(s.jurisdiction), "stroke-width": 2, "stroke-dasharray": !s.reachable ? "5 4" : "none" }));
+    g.append(el("text", { x: cx, y: cy - 6, "text-anchor": "middle", fill: "var(--text)", "font-weight": 600, "font-size": 14 }, s.site));
+    g.append(el("text", { x: cx, y: cy + 13, "text-anchor": "middle", fill: state ? "var(--bad)" : "var(--muted)", "font-size": 12, "font-weight": state ? 700 : 400 }, state || s.city));
+    if (s.leads > 0) {
+      g.append(el("rect", { x: cx + 30, y: cy - 39, width: 34, height: 18, rx: 9, fill: jcolor(s.jurisdiction) }));
+      g.append(el("text", { x: cx + 47, y: cy - 26, "text-anchor": "middle", fill: "#fff", "font-size": 11, "font-weight": 700 }, "★" + s.leads));
+    }
+    g.onclick = () => toggleDown(s.site);
+    svg.append(g);
+  }
+}
+
+// --- residency ---
+function drawResidency() {
+  const r = view.residency;
+  $("viol").className = "big " + (r.violations ? "bad" : "ok");
+  $("viol").firstChild.textContent = r.violations ? fmtBytes(r.violations) : "0";
+  $("viol").lastChild.textContent = r.violations ? "stored outside their jurisdiction" : "bytes stored outside their jurisdiction";
+  $("denied").textContent = r.denied; $("blocked").textContent = r.blocked; $("relayed").textContent = r.relayed;
+  const t = $("matrix");
+  t.replaceChildren();
+  const head = t.insertRow();
+  head.innerHTML = "<th>Stored at</th>" + r.labels.map(l => `<th class="num"><span class="dot" style="background:${jcolor(l)}"></span>${l} data</th>`).join("");
+  for (const s of view.sites) {
+    const row = t.insertRow();
+    row.insertCell().innerHTML = `<span class="dot" style="background:${jcolor(s.jurisdiction)}"></span>${s.site}`;
+    for (const l of r.labels) {
+      const n = r.bytes?.[s.site]?.[l] || 0, c = row.insertCell();
+      c.className = "num " + (l === s.jurisdiction ? "own" : n ? "leak" : "zero");
+      c.textContent = l === s.jurisdiction || n ? fmtBytes(n) : "0";
+    }
+  }
+}
+
+// --- partitions ---
+function drawPartitions() {
+  const t = $("parts");
+  t.replaceChildren();
+  t.insertRow().innerHTML = "<th>Partition</th><th>Leader</th><th class='num'>Term</th><th>Placement score (ms)</th><th>Replica lag (entries)</th><th>Write gap</th><th class='num'>Worst pause</th>";
+  for (const p of view.partitions || []) {
+    const row = t.insertRow();
+    row.insertCell().innerHTML = `<span class="dot" style="background:${jcolor(p.jurisdiction)}"></span>${p.id}`;
+    row.insertCell().innerHTML = p.leader ? `<span style="color:${jcolor(p.jurisdiction)};font-weight:600">${p.leader}</span>` : `<span class="bad-t">none</span>`;
+    row.insertCell().outerHTML = `<td class="num">${p.term || "–"}</td>`;
+    row.insertCell().innerHTML = Object.entries(p.scores || {}).filter(([, v]) => v >= 0).sort((a, b) => a[1] - b[1])
+      .map(([s, v]) => `<span class="chip" style="${s === p.leader ? "font-weight:700;color:" + jcolor(p.jurisdiction) : ""}">${s} ${v.toFixed(0)}</span>`).join("") || `<span class="muted">idle</span>`;
+    row.insertCell().innerHTML = Object.entries(p.lag).map(([s, n]) => `<span class="chip ${n > 50 ? "hot" : ""}">${s} ${n}</span>`).join("");
+    const gap = p.last_write_ms ? view.now_ms - p.last_write_ms : null;
+    const gc = row.insertCell();
+    if (gap == null || gap > 30000) gc.innerHTML = `<span class="muted">idle</span>`;
+    else {
+      const cls = gap < 500 ? "ok" : gap < 3000 ? "warn" : "bad";
+      gc.innerHTML = `<span class="bar"><span style="width:${Math.min(100, gap / 30)}%;background:var(--${cls})"></span></span>` +
+        `<span class="${cls}-t">${gap < 500 ? "flowing" : "stalled " + secs(gap)}</span>`;
+    }
+    const w = p.worst_pause_ms, wc = row.insertCell();
+    wc.className = "num " + (!w ? "muted" : w < 3000 ? "warn-t" : "bad-t");
+    wc.textContent = w ? secs(w) : "–";
+  }
+}
+
+// --- events: what changed since the previous view ---
+function note(text) {
+  events.unshift({ at: new Date(), text });
+  events.length = Math.min(events.length, 80);
+}
+function diff() {
+  if (!prev) return;
+  const fk = f => JSON.stringify({ l: (f.links || []).map(l => [pairKey(l.a, l.b), l.delay_ms, l.loss_pct]).sort(), d: [...(f.down || [])].sort(), n: !!f.no_detours });
+  if (fk(prev.faults) !== fk(view.faults)) {
+    const parts = (view.faults.links || []).map(l => `${l.a}⇄${l.b} +${l.delay_ms} ms, ${l.loss_pct}% loss`)
+      .concat((view.faults.down || []).map(s => `${s} down`)).concat(view.faults.no_detours ? ["detours OFF"] : []);
+    note(parts.length ? "Faults: " + parts.join("; ") : "Faults cleared");
+  }
+  for (const s of view.sites) {
+    const o = prev.sites.find(x => x.site === s.site);
+    if (!o) continue;
+    if (o.down !== s.down) note(`${s.site} ${s.down ? "is DOWN" : "is back up"}`);
+    if (o.reachable !== s.reachable) note(`${s.site} ${s.reachable ? "process reachable again" : "process unreachable"}`);
+    for (const [peer, l] of Object.entries(s.links || {})) {
+      const ov = o.links?.[peer]?.via || "", nv = l.via || "";
+      if (ov !== nv) note(nv ? `${s.site} → ${peer} detours through ${nv}` : `${s.site} → ${peer} back on the direct link`);
+    }
+  }
+  for (const p of view.partitions || []) {
+    const o = (prev.partitions || []).find(x => x.id === p.id);
+    if (!o) continue;
+    if (o.leader !== p.leader && p.leader) note(`${p.id} leader ${o.leader || "none"} → ${p.leader} (term ${p.term})`);
+    const seen = new Set((o.pauses || []).map(x => x.end_ms));
+    for (const x of p.pauses || []) if (!seen.has(x.end_ms)) note(`${p.id} writes resumed after a ${secs(x.gap_ms)} pause`);
+  }
+}
+function drawEvents() {
+  $("events").replaceChildren(...events.map(e => {
+    const li = document.createElement("li");
+    const t = document.createElement("time");
+    t.textContent = e.at.toTimeString().slice(0, 8);
+    li.append(t, e.text);
+    return li;
+  }));
+}
+
+function fillSiteSelect() {
+  const sel = $("downSite");
+  if (sel.options.length === view.sites.length) return;
+  sel.replaceChildren(...view.sites.map(s => new Option(`${s.site} (${s.city})`, s.site)));
+  const j = view.jurisdictions[0];
+  $("slow").textContent = `Slow link ${site(j.sites[0]).city} ⇄ ${site(j.sites[1]).city}`;
+}
+
+async function tick() {
+  try {
+    const r = await fetch("/api/state", { cache: "no-store" });
+    view = await r.json();
+    $("banner").style.display = "none";
+  } catch {
+    $("banner").style.display = "block";
+    return;
+  }
+  if (!view.sites) return;
+  fillSiteSelect();
+  $("detours").textContent = "Detours: " + (view.faults.no_detours ? "OFF" : "on");
+  $("detours").style.borderColor = view.faults.no_detours ? "var(--warn)" : "";
+  diff();
+  drawMap(); drawResidency(); drawPartitions(); drawEvents();
+  $("clock").textContent = new Date(view.now_ms).toTimeString().slice(0, 8);
+  prev = view;
+}
+tick();
+setInterval(tick, 500);
+</script>
+</body>
+</html>
