@@ -24,20 +24,23 @@ Blueprint (architecture rationale, roadmap, demo script, backlog with status dro
 
 - `go vet ./... && go test -race ./...`: unit tests plus in-process clusters that kill leaders
 - `go run ./cmd/hydra topo` validates and prints `topology.json`
-- `scripts/up.sh` builds `bin/hydra` and starts one broker per site (logs in `data/logs/`); `scripts/down.sh` stops them; `rm -rf data` resets all state
+- `scripts/up.sh` builds `bin/hydra`, starts one broker per site and the observer (dashboard http://127.0.0.1:7100/; logs in `data/logs/`); `scripts/down.sh` stops them; `rm -rf data` resets all state
 - `bin/hydra produce -site eu-par -label EU -key k -value v` and `bin/hydra fetch -site eu-ams -label EU -partition 0`
+- `bin/hydra status` (text view of all brokers), `bin/hydra load -sites eu-par,in-hyd,us-east`, `bin/hydra faults -link eu-fra,eu-par,300,5 -down in-del [-no-detours]` / `-clear`, `bin/hydra hop -site eu-fra -dst us-east -label EU [-via eu-ams] [-bypass]`
+- `bin/hydra check -scenario demo|brownout|site-down|slow-link|jurisdiction-down [-spool data/spool] [-sites ...]` (tagged run through a fault scenario, then PASS/FAIL on 8 properties; exit code 1 on FAIL); `AUTO=1 scripts/demo.sh` runs the narrated demo, steps 0–8 (drop `AUTO=1` to advance with Enter)
 - `curl -s 127.0.0.1:7101/v1/state | jq` shows one broker's links, groups and counters
 
 ## Layout
 
-- `cmd/hydra`: the single binary and its subcommands
 - `internal/topo`: topology, placement, residency predicate, simulated RTT
 - `internal/api`: edge HTTP API wire types (CONTRACTS §4, §7, §8)
 - `internal/mesh`: broker-to-broker streams, M1–M3, relays, probes, simulated latency, faults (§5)
-- `internal/broker`: one site; `fsm.go` state machine (§6.3), `group.go` Raft per partition (§6.1), `broker.go` edge API (§4)
-- `internal/sdk`: client used by the CLI, load generator and checker
+- `internal/broker`: one site; `fsm.go` state machine (§6.3), `group.go` Raft per partition (§6.1), `placement.go` leadership placement (§6.4), `broker.go` edge API (§4)
+- `internal/sdk`: client used by the CLI, load generator and checker: hedging, latency-ordered brokers, `spool.go` (residency-aware spool, §4.4), `admin.go` (management-plane fan-out: states, faults, hop)
+- `internal/observer`: dashboard backend (`derive`) and `web/index.html` (embedded, no dependencies)
 - `internal/testkit`: throwaway topologies on free ports for tests
-- `scripts/`: `up.sh`, `down.sh`
+- `cmd/hydra`: `main.go` (dispatch, topo, broker, produce/fetch, observer), `ops.go` (faults, status, hop), `load.go` (load generator, shared produce loop), `check.go` (checker, scenarios, residency probes)
+- `scripts/`: `up.sh`, `down.sh`, `demo.sh`
 - `topology.json`: demo deployment, EU, IN and US × 3 sites; ports 7100 observer, 7101–7109 API, 7201–7209 mesh
 
 ## Glossary

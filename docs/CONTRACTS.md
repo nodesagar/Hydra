@@ -48,10 +48,14 @@ Demo ports: observer 7100, edge APIs 7101–7109, mesh 7201–7209.
 | --- | --- | --- | --- |
 | `hydra topo [-topology f]` | – | none; validates and prints | 0 |
 | `hydra broker -site <site> [-topology f] [-data dir]` | site `api` (HTTP), site `mesh` (TCP) | `<data>/<site>/<partition id>/` | 1 |
-| `hydra observer [-topology f]` | `observer` (HTTP: dashboard, fault fan-out) | none | 2 |
+| `hydra observer [-topology f]` | `observer` (HTTP): `GET /` dashboard, `GET /api/state` derived view, `POST /api/faults` fan-out of §8 | none | 2 |
 | `hydra produce -site s -label L [-key k] -value v [-n count]` | – | none; SDK client at site s | 1 |
 | `hydra fetch -site s -label L [-partition p] [-offset o] [-max m]` | – | none; SDK client at site s | 1 |
-| `hydra load …`, `hydra check …` | – | – | 2, 3 |
+| `hydra faults [-link a,b,delay[,loss]]… [-down s1,s2] [-clear]` | – | posts §8 to every broker | 2 |
+| `hydra status` | – | text view of every broker's §7 state: routes, residency matrix, replica lag | 2 |
+| `hydra load [-sites s1,s2] [-rate r] [-duration d]` | – | producers per site; prints throughput, p50/p99, stalls, longest gap per partition | 2 |
+| `hydra hop -site s -dst d -label L [-via v] [-bypass]` | – | calls §4.3.8 | 2 |
+| `hydra check [-scenario none,slow-link,site-down,brownout,jurisdiction-down,demo] [-sites s1,s2] [-spool dir] [-duration d] [-max-pause p]` | – | tagged producers through a fault scenario, then read-back verification; exit code 1 on FAIL | 3–4 |
 
 Defaults: `-topology topology.json`, `-data data`.
 
@@ -75,7 +79,7 @@ Every non-2xx response has the body `{"error":"<CODE>","message":"<text>"}`.
 | `UNAVAILABLE` | 503 | yes | no leader yet, site down, timeout, leader moved during a forward |
 | `INTERNAL` | 500 | no | bug |
 
-Clients retry `UNAVAILABLE` and network errors with jittered exponential backoff (50 ms start, 1 s cap). Producer idempotence (§6.3) makes produce retries safe.
+Clients retry `UNAVAILABLE` and network errors with jittered exponential backoff (50 ms start, 250 ms cap), rotating through the label's brokers. Clients also hedge: when a broker has not answered within 2× its smoothed latency (at least 30 ms), the same request goes to the next broker of the label's jurisdiction, and the first answer wins. Every endpoint is safe to repeat: produce deduplicates by producer id and sequence (§6.3), commit sets a value, and fetch and offsets only read. The SDK orders brokers by smoothed latency (RTT + 20 ms until measured, drifting back with a 10 s half-life), so a slow entry broker drops down the order. Producer idempotence (§6.3) makes produce retries safe.
 
 ### 4.3 Endpoints
 
@@ -110,6 +114,15 @@ Clients retry `UNAVAILABLE` and network errors with jittered exponential backoff
 **4.3.5 `GET /v1/metadata`** → `{"site":"eu-par","jurisdiction":"EU","partitions":[{"id":"payments.EU.0","leader":"eu-fra","voters":["eu-fra","eu-par","eu-ams"]}]}`. It lists only the partitions this broker hosts; `leader` is `""` while unknown.
 
 **4.3.6 `GET /v1/state`**: §7. **4.3.7 `GET` and `POST /v1/faults`**: §8.
+
+**4.4 SDK spool** (client side, opt-in with `sdk.Client.Spool` or `hydra check -spool dir`)
+
+- When every broker of a batch's jurisdiction has been unreachable for 2 s, the SDK appends the batch to a local file (fsynced) and returns `{"spooled":true,"base_offset":-1}`. Normal failovers finish faster and never spool.
+- While a partition's spool is non-empty, later batches join its tail, so order holds.
+- A background drainer resends each partition's batches in order every 0.5 s, with their original producer id and sequence. A batch that the brokers already hold is deduplicated (§6.3). Partitions drain in parallel, and writes keep flowing during a drain.
+- **R6:** only a client located inside the batch's jurisdiction spools. Anywhere else the SDK returns the error, because parking the data would store it abroad.
+
+**4.3.8 `POST /v1/debug/hop`**: `{"dst":"us-east","via":"","label":"EU","bypass":false}` → `{"refused_by":"sender"}`. The broker opens a header-only mesh stream (kind `http`, no record data) and reports which check refused it: `sender` (M1), `relay` (M2), `receiver` (M3), or `""` when accepted. `bypass` skips the sender's own M1 check, as a buggy broker would, so the demo can show M2 and M3 holding on their own. Refusals are counted in `firewall_blocked` where they happen.
 
 ## 5. Mesh (broker-to-broker TCP)
 
@@ -151,14 +164,23 @@ After the header the stream belongs to the kind's protocol. `via` names the sing
 - Read deadlines apply to the delayed stream, so Raft and HTTP timeouts see simulated latency.
 - A site listed as down closes all its mesh connections, refuses new ones, and makes its API drop connections, except `GET /v1/state` and `GET`/`POST /v1/faults`: that management plane stays up so the observer can show and heal the site.
 
+### 5.6 Routing
+
+- Each site keeps one route per peer of its own jurisdiction (the only peers it sends data to): direct, or through exactly one relay.
+- Path cost is measured round-trip time in ms. Direct: this site's smoothed RTT to `dst`. Through relay `r`: RTT to `r`, plus `r`'s latest row entry for `dst`, plus 1 ms. A hop costs +∞ if it is suspect or unmeasured, if `r`'s row is older than 3 s, or if the row lists `dst` as suspect.
+- Candidates are direct and every site of `dst`'s jurisdiction except this site and `dst`. A relay outside the label's jurisdiction is never a candidate, and M1–M3 still check every hop.
+- Every 1 s each route is re-evaluated. It switches when the best candidate costs at most 80% of the current path for 3 consecutive rounds, or at once when the current path is +∞ and a finite one exists.
+- On a switch the site closes the data streams it dialled on the old path; their owners (Raft transport, HTTP client) redial over the new one. If the chosen relay cannot be dialled, `Dial` falls back to direct.
+- Probes are never routed: they measure direct links. `GET /v1/state` reports each peer's relay in `links.<peer>.via`.
+
 ## 6. Replication (Raft per partition)
 
 ### 6.1 Setup
 
 - There is one `hashicorp/raft` instance per partition on each voter site. Server id and address are the site name, and the transport is `raft.NetworkTransport` over the mesh (`kind: raft`).
-- Storage: `raft-boltdb/v2` (`raft.db`, log plus stable) and a file snapshot store keeping 2 snapshots, both under `<data>/<site>/<partition id>/`.
+- Storage: `raft-boltdb/v2` (`raft.db`, log plus stable) and a file snapshot store keeping 2 snapshots, both under `<data>/<site>/<partition id>/`. Log appends are fsynced only with `hydra broker -fsync` (D9).
 - Bootstrap: on first start (no existing state) every voter calls `BootstrapCluster` with the identical voter list from §2.5.
-- Timing: heartbeat and election timeout 500 ms, leader lease 250 ms, commit timeout 20 ms, pre-vote on (library default). Apply timeout 1 s, forward timeout 1.5 s, client request timeout 2 s.
+- Timing: heartbeat timeout 500 ms (dead-leader detection), election timeout 500 ms (candidate retry; it bounds the failover tail), raised to 2 s on a leader only while it hands leadership off (each transfer phase is bounded by it), leader lease 500 ms (D18), commit timeout 20 ms, pre-vote on (library default). Apply timeout 1 s, forward timeout 3.5 s, client request timeout 4 s. Deadlines outlast a write through a browned-out site (about 1.2 s at +300 ms per hop) so slowness never turns into retries; failover does not wait on them (Raft detects a dead leader; a down site closes its connections at once).
 
 ### 6.2 Commands (gob-encoded Raft log entries)
 
@@ -173,7 +195,16 @@ After the header the stream belongs to the kind's protocol. `via` names the sing
 - Defense in depth: a `produce` whose label differs from the partition's jurisdiction is rejected at apply time.
 - Idempotence: per producer id the state machine keeps the last batch's (base seq, base offset, count). The same base seq returns that base offset with `duplicate: true`. A lower base seq returns `duplicate: true` with base offset -1. A higher one is appended. The SDK keeps at most one batch in flight per partition.
 - Retention: the 50,000 most recent records per partition stay in memory. `log_start_offset` advances past dropped records.
+- Pauses: every produce carries the leader's wall clock, so every replica records the same pauses. Gaps are judged per producer id against that producer's own rhythm (a smoothed gap between its batches). A gap is a pause when it is at least 0.3 s and at least 4× that rhythm, and at most 30 s. A producer's first batches, a producer that stops, and anything over 30 s count as idle. The last 8 pauses (end time, length) are reported in §7.
 - Snapshots hold the retained records, producer table and group offsets.
+
+### 6.4 Leadership placement
+
+- Each leader counts its applied produces per entry site: the broker the client reached, taken from `Hydra-Forwarded-By` (or the leader itself). Every 1 s the counts update smoothed shares: new = 0.5 × old + 0.5 × this round's fraction. Shares under 1% are dropped, and a new leader starts with none.
+- The leader then scores every voter L as a would-be leader: the share-weighted mean of `cost(entry, L)` plus `cost(L, k-th nearest other voter)`, where k = ⌊voters/2⌋ is the number of followers a majority needs. `cost` is the mesh's measured path cost between two sites (direct, or one relay of the jurisdiction; +∞ if unknown or suspect).
+- It hands leadership to the best voter (`LeadershipTransferToServer`) when that voter scores at most 80% of the leader's own score for 3 consecutive rounds with traffic, and at least 10 s after the leader took over or last asked for a transfer (3 s after a transfer that failed). Idle rounds reset the count.
+- Evacuation: when the best voter scores at most 40% of the leader and saves at least 100 ms, one round suffices, with a 2 s cooldown. A slow leader site raises its own score, so its leaders leave within a few seconds. A dead leader is replaced by Raft election. Idle partitions keep their leader.
+- `GET /v1/state` reports the leader's scores (`groups[].scores`, ms, -1 when unknown) and `counters.leader_transfers`.
 
 ## 7. Observer state (`GET /v1/state`)
 
@@ -181,8 +212,9 @@ After the header the stream belongs to the kind's protocol. `via` names the sing
 {"site":"eu-fra","jurisdiction":"EU","down":false,"now_ms":1793434000000,
  "links":{"eu-par":{"rtt_ms":10.4,"suspect":false,"via":""}},
  "groups":[{"id":"payments.EU.0","role":"leader","leader":"eu-fra","term":3,"commit_index":1042,
-            "applied_index":1042,"log_end_offset":997,"last_write_ms":1793433999000}],
- "counters":{"produced_records":997,"residency_denied":2,"firewall_blocked":0,"relayed_streams":0,
+            "applied_index":1042,"log_end_offset":997,"last_write_ms":1793433999000,
+            "pauses":[{"end_ms":1793433990000,"gap_ms":1880}],"scores":{"eu-fra":9.1,"eu-par":18.9,"eu-ams":17.6}}],
+ "counters":{"produced_records":997,"residency_denied":2,"firewall_blocked":0,"relayed_streams":0,"leader_transfers":1,
              "stored_bytes_by_label":{"EU":123456}}}
 ```
 
@@ -191,8 +223,10 @@ After the header the stream belongs to the kind's protocol. `via` names the sing
 ## 8. Faults (`GET` and `POST /v1/faults`)
 
 ```json
-{"links":[{"a":"eu-fra","b":"eu-par","delay_ms":300,"loss_pct":5}],"down":["in-mum"]}
+{"links":[{"a":"eu-fra","b":"eu-par","delay_ms":300,"loss_pct":5}],"down":["in-mum"],"no_detours":false}
 ```
+
+`no_detours` is the demo's A/B switch: while true, routing (§5.6) keeps every path direct and drops existing detours at once.
 
 A POST replaces the whole fault state; GET returns it. Links are symmetric. Each broker applies the entries that involve itself. The observer posts the same body to every broker.
 
@@ -205,6 +239,7 @@ A POST replaces the whole fault state; GET returns it. Links are symmetric. Each
 | R3 | Produce: accepted only by a broker allowed for the batch label. |
 | R4 | Read: fetch, commit and offsets are served only when both client site and broker are allowed for the label. |
 | R5 | Side channels: logs, metrics, state and gossip never contain record keys or values. |
+| R6 | Spool: a client parks a label's records on its own disk only if it sits inside that jurisdiction (§4.4). |
 | A1 | Durability: an acknowledged produce is committed on a majority of the partition's voters. |
 | A2 | Isolation: no Raft group, lock or quorum spans two jurisdictions. |
 | A3 | Pause: writes to partitions led by a failed site resume within 3 s. |
