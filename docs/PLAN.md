@@ -6,9 +6,9 @@ This file is the single source of build status. Update the checkboxes, **Now** a
 
 ## Now
 
-- **Phase:** 4 in progress: 4.1 P1 done (hedging, brownout hardening, spool; unrestricted topic deferred) 2026-10-31. Still open from Phase 3: 3.4, the backup video, which needs your screen recording.
-- **Next action:** 3.5 pitch deck (blueprint backlog row 11). Then 4.2 P2: Kafka wire gateway via kmsg (row 16).
-- **Open questions for the user:** pitch deck format, claude.ai slides or .pptx (asked 2026-10-31). Assumed: 36 h, Go, demo on one laptop.
+- **Phase:** 4 in progress: 4.1 P1 done (hedging, brownout hardening, spool; unrestricted topic deferred) and 3.5 pitch deck done, 2026-10-31. Still open from Phase 3: 3.4, the backup video, which needs your screen recording.
+- **Next action:** 4.2 P2: Kafka wire gateway via kmsg (blueprint backlog row 16). kmsg (franz-go) is not an allowed dependency yet, so a DECISIONS.md entry comes first.
+- **Open questions for the user:** none blocking. Assumed: 36 h, Go, demo on one laptop.
 
 Legend: `[x]` done · `[~]` in progress · `[ ]` not started. "G1 check" lines are the exact commands that prove a gate.
 
@@ -56,7 +56,7 @@ G2 result (2026-10-31, fsync off, 10 records/s per partition from eu-par, in-hyd
 - [x] 3.2 `hydra check` (D16): tagged producers, built-in fault scenarios, read-back verification of 8 properties, exit code 0 only on PASS. Found and fixed on the way: double-reading partitions with two producer sites in one jurisdiction (checker bug), and slowness-driven retries (D15).
 - [x] 3.3 Scenarios: `hydra check -scenario none|slow-link|site-down|brownout|demo`; `scripts/demo.sh` walks demo steps 0–7 (Enter to advance, `AUTO=1` for rehearsal or recording) with the checker as load and proof; detours A/B switch (`no_detours` in §8, `hydra faults -no-detours`, dashboard button).
 - [ ] 3.4 Backup video: **needs you.** Run `scripts/up.sh`, open http://127.0.0.1:7100/, screen-record while `AUTO=1 scripts/demo.sh` runs (about 2 minutes) in a terminal beside the dashboard.
-- [ ] 3.5 Pitch deck (blueprint backlog row 11): problem, three challenges, architecture, live demo steps 0–8, proof slide from `hydra check`, measured numbers from the gate results. Format to confirm with you: claude.ai slides or .pptx.
+- [x] 3.5 Pitch deck (blueprint backlog row 11): `docs/hydra-stream-pitch.pptx`, 12 wide slides with speaker notes: problem, the one-live-graph idea, architecture, one slide per challenge with native charts of the gate numbers, demo steps 0–8, proof (abridged `data/logs/demo-check.log`: 8 of 8 PASS, 16,969 records), differentiation, real vs simulated, next steps and SDG 9.1. Colors match the dashboard. Built with a pptxgenjs script kept outside the repo; edit the .pptx directly.
 
 G3 check: `scripts/up.sh`, then `bin/hydra check -scenario demo` three times (each about 45 s); the full narrative is `AUTO=1 scripts/demo.sh`.
 
@@ -78,12 +78,13 @@ G3 result (2026-10-31): `check -scenario demo` passed 3 of 3 runs on the final b
 The blueprint's Backlog table has a Status dropdown per row. Keep it in step with this file at the end of each step.
 Ids: doc `c46ee87e-62ed-4aea-b818-ca61f74c0b70`, body node `508b20ee-e2e2`, table `my8p62d66y5.22225`, Status column 4, enum `28b6bb39-bc85` (index 0 Not started, 1 In progress, 2 Done). Rows count from 1 below the header, in backlog order.
 How: `read` the body with `{"kind":"view","sinceRev":<last rev>}`, then `update` with one `replace` per cell, target `{"kind":"cell","table":…,"row":n,"col":4}`, `ifRev` = that read's rev, content `<?claude block x?>` with `x` a dropdown chip.
-Last sync: doc rev 30 (2026-10-31). Rows 1–10 and 12–14 Done; row 11 In progress; rows 15 (unrestricted topic, deferred, D20) and 16–18 Not started.
+Last sync: doc rev 30 (2026-10-31). Rows 1–10 and 12–14 Done; row 11 In progress; rows 15 (unrestricted topic, deferred, D20) and 16–18 Not started. Row 11 (scenario scripts, pitch, backup video) stays In progress until 3.4 is recorded.
 
-Notion mirror ("Hydra Stream — Build HQ", ids in the `notion-build-hq` memory) is secondary to this file. Last sync 2026-10-31: roadmap rows match the checkboxes here (3.4, 3.5 and 4.2 Not started), decisions D1–D20, and the HQ page body (status callouts, challenge table, measurements, diagrams, commands, layout), which goes stale unless refreshed with the rows. In auto mode, Notion writes go through when you ask for the sync; unrequested ones were denied. Notion's SQL query tool needs a Business plan; find rows with `notion-search` scoped to the data source.
+Notion mirror ("Hydra Stream — Build HQ", ids in the `notion-build-hq` memory) is secondary to this file. Last sync 2026-10-31: roadmap rows match the checkboxes here (3.4 and 4.2 Not started), decisions D1–D20, and the HQ page body (status callouts, challenge table, measurements, diagrams, commands, layout), which goes stale unless refreshed with the rows. In auto mode, Notion writes go through when you ask for the sync; unrequested ones were denied. Notion's SQL query tool needs a Business plan; find rows with `notion-search` scoped to the data source.
 
 ## Session log (newest first)
 
+- **2026-10-31 · 3.5 pitch deck done; Phases 2–4 committed.** Eight commits on `main` by area (api, mesh, broker, sdk, observer, cmd, scripts, docs), each building and vetting on its own, after `go vet` and `go test -race` passed; you push. Deck `docs/hydra-stream-pitch.pptx` (format: .pptx, your choice) validated and visually checked slide by slide. Allow rules for Notion create-pages and blueprint updates added to `.claude/settings.local.json` (git-ignored). Next: 4.2.
 - **2026-10-31 · Notion synced.** Roadmap rows 2.1, 2.2, 3.1–3.3 and 4.1 set Done with notes; 3.4 got recording instructions; new row and step 3.5, pitch deck; decisions D9–D20 added (checked for duplicates); HQ page body refreshed, it still said Phase 1. Checkbox 4.1 closed here. Next: 3.5, format pending your answer.
 - **2026-10-31 · 4.1 P1 done.** Residency-aware spool with lock-free parallel drain (D19); the checker learned `-spool` and the `jurisdiction-down` scenario; the demo got step 6, all of India dark; safety nets for orphaned brokers after an orphan held a port; unrestricted topic deferred (D20). Final checks: demo 4,737 of 4,737 (1.72 s), brownout 6,219 of 6,219 (1.39 s), jurisdiction-down with spool 4,708 of 4,708 (2.08 s), narrated demo 16,969 of 16,969.
 - **2026-10-31 · Phase 4 started.** SDK hedging (D17). The checker drove a hardening pass (D18): leader lease, placement cadence and traffic rule, an evacuation fast path, a per-hand-off election timeout via `ReloadConfig`, retries after failed transfers; demo script heals between faults. Next: spool.
