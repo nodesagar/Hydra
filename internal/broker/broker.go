@@ -26,6 +26,10 @@ import (
 const maxBatch = 1000
 
 type Broker struct {
+	// Fsync makes every Raft log append durable on disk before it counts (CONTRACTS §6.1).
+	// Off by default: the demo runs every site on one machine, where it only adds latency.
+	Fsync bool
+
 	t      *topo.Topology
 	site   *topo.Site
 	data   string
@@ -37,6 +41,8 @@ type Broker struct {
 
 	produced        atomic.Int64
 	residencyDenied atomic.Int64
+	transfers       atomic.Int64
+	done            chan struct{}
 	closeOnce       sync.Once
 }
 
@@ -46,7 +52,7 @@ func New(t *topo.Topology, site, dataDir string, log hclog.Logger) (*Broker, err
 	if s == nil {
 		return nil, fmt.Errorf("unknown site %q", site)
 	}
-	b := &Broker{t: t, site: s, data: filepath.Join(dataDir, site), mesh: mesh.New(t, site), groups: map[string]*group{}, log: log}
+	b := &Broker{t: t, site: s, data: filepath.Join(dataDir, site), mesh: mesh.New(t, site), groups: map[string]*group{}, log: log, done: make(chan struct{})}
 	b.fwd = &http.Client{Timeout: forwardTimeout, Transport: &http.Transport{
 		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
 			host, _, _ := net.SplitHostPort(addr)
@@ -64,6 +70,7 @@ func New(t *topo.Topology, site, dataDir string, log hclog.Logger) (*Broker, err
 	mux.HandleFunc("GET /v1/state", b.handleState)
 	mux.HandleFunc("GET /v1/faults", b.handleGetFaults)
 	mux.HandleFunc("POST /v1/faults", b.handleSetFaults)
+	mux.HandleFunc("POST /v1/debug/hop", b.handleHop)
 	b.srv = &http.Server{Handler: b.middleware(mux), ReadHeaderTimeout: 5 * time.Second}
 	return b, nil
 }
@@ -73,7 +80,7 @@ func (b *Broker) Start() error {
 		return err
 	}
 	for _, pid := range b.t.Partitions(b.site.Jurisdiction) {
-		g, err := openGroup(b.data, b.t, b.mesh, b.site.Name, pid, b.log.Named(pid.String()))
+		g, err := openGroup(b.data, b.t, b.mesh, b.site.Name, pid, b.Fsync, b.log.Named(pid.String()))
 		if err != nil {
 			b.Close()
 			return fmt.Errorf("partition %s: %w", pid, err)
@@ -87,11 +94,13 @@ func (b *Broker) Start() error {
 	}
 	go b.srv.Serve(ln)
 	go b.srv.Serve(b.mesh.Listen(mesh.KindHTTP, ""))
+	go b.placeLoop()
 	return nil
 }
 
 func (b *Broker) Close() {
 	b.closeOnce.Do(func() {
+		close(b.done)
 		b.srv.Close()
 		for _, g := range b.groups {
 			g.close()
@@ -164,6 +173,11 @@ func (b *Broker) handleProduce(w http.ResponseWriter, r *http.Request) {
 	}
 	if !res.Duplicate {
 		b.produced.Add(int64(res.Count))
+		entry := r.Header.Get(api.HeaderForwardedBy) // the broker the client reached; empty when that was us
+		if entry == "" {
+			entry = b.site.Name
+		}
+		g.place.noteEntry(entry)
 	}
 	reply(w, api.ProduceResponse{PartitionID: g.id, BaseOffset: res.BaseOffset, Count: res.Count, Duplicate: res.Duplicate, Leader: b.site.Name})
 }
@@ -236,13 +250,14 @@ func (b *Broker) handleState(w http.ResponseWriter, r *http.Request) {
 		Counters: api.Counters{
 			ProducedRecords: b.produced.Load(), ResidencyDenied: b.residencyDenied.Load(),
 			FirewallBlocked: b.mesh.FirewallBlocked.Load(), RelayedStreams: b.mesh.RelayedStreams.Load(),
+			LeaderTransfers:    b.transfers.Load(),
 			StoredBytesByLabel: map[string]int64{},
 		},
 	}
 	for _, pid := range b.t.Partitions(b.site.Jurisdiction) {
 		g := b.groups[pid.String()]
 		st.Groups = append(st.Groups, g.state())
-		_, _, bytesByLabel := g.fsm.stats()
+		_, _, bytesByLabel, _ := g.fsm.stats()
 		for label, n := range bytesByLabel {
 			st.Counters.StoredBytesByLabel[label] += n
 		}
@@ -271,6 +286,19 @@ func (b *Broker) handleSetFaults(w http.ResponseWriter, r *http.Request) {
 	}
 	b.mesh.SetFaults(f)
 	reply(w, struct{}{})
+}
+
+func (b *Broker) handleHop(w http.ResponseWriter, r *http.Request) {
+	var req api.HopRequest
+	if _, ok := decode(w, r, &req); !ok {
+		return
+	}
+	by, err := b.mesh.TryHop(req.Dst, req.Via, req.Label, req.Bypass)
+	if err != nil {
+		fail(w, api.ErrBadRequest, "hop: %v", err)
+		return
+	}
+	reply(w, api.HopResponse{RefusedBy: by})
 }
 
 // --- helpers ---

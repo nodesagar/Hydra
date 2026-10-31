@@ -18,9 +18,14 @@ import (
 func cluster(t *testing.T) (*topo.Topology, map[string]*Broker) {
 	tp := testkit.Topology(t, `{"EU/EU":4,"US/US":4,"EU/US":30}`, `[{"name":"payments","partitions":2}]`,
 		testkit.Juris{Name: "EU", Sites: []string{"eu-a", "eu-b", "eu-c"}}, testkit.Juris{Name: "US", Sites: []string{"us-a"}})
+	return tp, startBrokers(t, tp, "EU")
+}
+
+// startBrokers starts one broker per site of jurisdiction j.
+func startBrokers(t *testing.T, tp *topo.Topology, j string) map[string]*Broker {
 	dir := t.TempDir()
 	bs := map[string]*Broker{}
-	for _, s := range tp.Sites("EU") {
+	for _, s := range tp.Sites(j) {
 		b, err := New(tp, s, dir, hclog.NewNullLogger())
 		if err != nil {
 			t.Fatal(err)
@@ -31,7 +36,7 @@ func cluster(t *testing.T) (*topo.Topology, map[string]*Broker) {
 		t.Cleanup(b.Close)
 		bs[s] = b
 	}
-	return tp, bs
+	return bs
 }
 
 // call posts body to site's edge API as a client located at clientSite; 0 means a network error.
@@ -54,7 +59,11 @@ func call(t *testing.T, tp *topo.Topology, site, clientSite, path string, body, 
 func TestClusterProduceFetchCommitFailover(t *testing.T) {
 	tp, bs := cluster(t)
 	const pid = "payments.EU.0"
-	testkit.Eventually(t, "a leader for "+pid, 5*time.Second, func() bool { return bs["eu-a"].groups[pid].leader() != "" })
+	// Every replica must know the leader: a follower that does not yet know it answers UNAVAILABLE (retriable).
+	testkit.Eventually(t, "every replica to agree on a leader for "+pid, 5*time.Second, func() bool {
+		l := bs["eu-a"].groups[pid].leader()
+		return l != "" && bs["eu-b"].groups[pid].leader() == l && bs["eu-c"].groups[pid].leader() == l
+	})
 	leader := bs["eu-a"].groups[pid].leader()
 	var others []string
 	for _, s := range tp.Sites("EU") {

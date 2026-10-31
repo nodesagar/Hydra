@@ -47,7 +47,7 @@ func TestFSMOffsetsIdempotenceAndLabel(t *testing.T) {
 	if start != 0 || hw != 5 || len(got) != 4 || got[0].Offset != 1 {
 		t.Fatalf("read: start=%d hw=%d n=%d", start, hw, len(got))
 	}
-	if _, _, b := f.stats(); b["EU"] != 15 || b["US"] != 0 {
+	if _, _, b, _ := f.stats(); b["EU"] != 15 || b["US"] != 0 {
 		t.Fatalf("bytes by label: %v", b)
 	}
 
@@ -67,7 +67,7 @@ func TestFSMOffsetsIdempotenceAndLabel(t *testing.T) {
 	if err := g.Restore(io.NopCloser(&buf)); err != nil {
 		t.Fatal(err)
 	}
-	if end, _, b := g.stats(); end != 5 || b["EU"] != 15 || g.committed("billing") != 4 {
+	if end, _, b, _ := g.stats(); end != 5 || b["EU"] != 15 || g.committed("billing") != 4 {
 		t.Fatalf("restored: end=%d bytes=%v", end, b)
 	}
 }
@@ -80,8 +80,31 @@ func TestFSMRetention(t *testing.T) {
 	if start != 10 || hw != retain+10 || got[0].Offset != 10 {
 		t.Fatalf("after retention: start=%d hw=%d first=%d", start, hw, got[0].Offset)
 	}
-	if _, _, b := f.stats(); b["EU"] != int64(retain*3) {
+	if _, _, b, _ := f.stats(); b["EU"] != int64(retain*3) {
 		t.Fatalf("bytes after retention = %d", b["EU"])
+	}
+}
+
+func TestFSMPauses(t *testing.T) {
+	f := newFSM(topo.PartitionID{Topic: "payments", Jurisdiction: "EU"})
+	seq := map[string]int64{}
+	write := func(producer string, now int64) {
+		apply(f, command{Op: "produce", Label: "EU", ProducerID: producer, BaseSeq: seq[producer], Records: recs(1), NowMS: now})
+		seq[producer]++
+	}
+	for _, now := range []int64{1_000, 1_100, 1_200, 1_300} { // p settles into a 100 ms rhythm
+		write("p", now)
+	}
+	write("p", 3_600)  // 2.3 s stall: a pause
+	write("q", 3_650)  // a new producer: nothing to compare with, no pause
+	write("p", 3_700)  // back in rhythm
+	write("p", 50_000) // 46 s: p stopped and came back, idle
+	write("r", 50_000)
+	write("r", 55_000) // r writes every 5 s...
+	write("r", 60_000) // ...so 5 s is its rhythm, not a pause
+	_, last, _, pauses := f.stats()
+	if last != 60_000 || len(pauses) != 1 || pauses[0] != (api.Pause{EndMS: 3_600, GapMS: 2_300}) {
+		t.Fatalf("last=%d pauses=%+v, want only the 2.3 s pause ending at 3600", last, pauses)
 	}
 }
 

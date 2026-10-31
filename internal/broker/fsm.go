@@ -20,6 +20,17 @@ import (
 // ponytail: memory-only retention; add segment files when demos outgrow 50k records.
 const retain = 50_000
 
+// Pause tracking (CONTRACTS §6.3). Per producer, on the leader clock carried in each command,
+// so every replica records the same pauses. A gap counts as a pause only against that producer's
+// own rhythm: at least pauseMinMS and pauseFactor times its smoothed gap. A producer that starts,
+// stops or writes rarely is idle, not paused; gaps beyond pauseMaxMS are idle too.
+const (
+	pauseMinMS  = 300
+	pauseFactor = 4
+	pauseMaxMS  = 30_000
+	keepPauses  = 8
+)
+
 var errLabel = errors.New("label does not match the partition's jurisdiction")
 
 // command is one Raft log entry (CONTRACTS §6.2), gob-encoded.
@@ -55,6 +66,8 @@ type stored struct {
 type batchRef struct {
 	BaseSeq, BaseOffset int64
 	Count               int
+	WriteMS             int64   // leader clock of this producer's last applied batch
+	GapMS               float64 // smoothed gap between this producer's batches; 0 until known
 }
 
 // fsm is one partition's replicated state machine (CONTRACTS §6.3).
@@ -68,6 +81,7 @@ type fsm struct {
 	groups    map[string]int64
 	bytes     map[string]int64 // stored key+value bytes per record label
 	lastWrite int64
+	pauses    []api.Pause
 }
 
 func newFSM(p topo.PartitionID) *fsm {
@@ -110,7 +124,23 @@ func (f *fsm) produce(c command) produceResult {
 	}
 	if c.ProducerID != "" {
 		// ponytail: producer table never expires; add a TTL when producer ids churn.
-		f.producers[c.ProducerID] = batchRef{c.BaseSeq, base, len(c.Records)}
+		ref := batchRef{BaseSeq: c.BaseSeq, BaseOffset: base, Count: len(c.Records), WriteMS: c.NowMS}
+		if last, ok := f.producers[c.ProducerID]; ok && last.WriteMS > 0 {
+			gap := c.NowMS - last.WriteMS
+			ref.GapMS = last.GapMS
+			switch {
+			case last.GapMS > 0 && gap >= max(pauseMinMS, int64(pauseFactor*last.GapMS)) && gap <= pauseMaxMS:
+				f.pauses = append(f.pauses, api.Pause{EndMS: c.NowMS, GapMS: gap})
+				if len(f.pauses) > keepPauses {
+					f.pauses = slices.Clone(f.pauses[len(f.pauses)-keepPauses:])
+				}
+			case last.GapMS == 0:
+				ref.GapMS = float64(gap)
+			case gap <= pauseMaxMS:
+				ref.GapMS = 0.8*last.GapMS + 0.2*float64(gap)
+			}
+		}
+		f.producers[c.ProducerID] = ref
 	}
 	f.lastWrite = c.NowMS
 	if drop := len(f.recs) - retain; drop > 0 {
@@ -145,10 +175,10 @@ func (f *fsm) committed(group string) int64 {
 	return -1
 }
 
-func (f *fsm) stats() (logEnd, lastWrite int64, bytesByLabel map[string]int64) {
+func (f *fsm) stats() (logEnd, lastWrite int64, bytesByLabel map[string]int64, pauses []api.Pause) {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
-	return f.start + int64(len(f.recs)), f.lastWrite, maps.Clone(f.bytes)
+	return f.start + int64(len(f.recs)), f.lastWrite, maps.Clone(f.bytes), slices.Clone(f.pauses)
 }
 
 // snapState is what a snapshot holds (CONTRACTS §6.3).
